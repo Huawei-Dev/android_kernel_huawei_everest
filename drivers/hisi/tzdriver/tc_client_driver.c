@@ -317,7 +317,9 @@ static void spoof_hash(const char *my_pkname,
 		apply_spoof_hash(my_pkname, hash_buf, aptouch_hash);
 	} else if (!strcmp(my_pkname, "/vendor/bin/hiaiserver")) {
 		apply_spoof_hash(my_pkname, hash_buf, hiaiserver_hash);
-	} else if (!strcmp(my_pkname, "/vendor/bin/CameraDaemon")) {
+	} else if (!strcmp(my_pkname, "/vendor/bin/CameraDaemon") ||
+		(!strcmp(my_pkname, "sec_mem") && process_path &&
+		!strcmp(process_path, "/vendor/bin/CameraDaemon"))) {
 		apply_spoof_hash(my_pkname, hash_buf, cameradaemon_hash);
 	} else if (!strcmp(my_pkname, "sec_mem") && process_path &&
 			!strcmp(process_path, "/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service")) {
