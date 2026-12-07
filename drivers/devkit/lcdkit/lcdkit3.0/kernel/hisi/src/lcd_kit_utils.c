@@ -623,7 +623,7 @@ int lcd_kit_alpm_setting(struct hisi_fb_data_type *hisifd, uint32_t mode)
 		mutex_lock(&disp_info->mipi_lock);
 		if (common_info->esd.support)
 			common_info->esd.status = ESD_STOP;
-		mutex_lock(&disp_info->mipi_lock);
+		mutex_unlock(&disp_info->mipi_lock);
 		ret = lcd_kit_dsi_cmds_tx(hisifd, &disp_info->alpm.off_cmds);
 		break;
 	case ALPM_ON_MIDDLE_LIGHT:
@@ -631,14 +631,14 @@ int lcd_kit_alpm_setting(struct hisi_fb_data_type *hisifd, uint32_t mode)
 		mutex_lock(&disp_info->mipi_lock);
 		if (common_info->esd.support)
 			common_info->esd.status = ESD_RUNNING;
-		mutex_lock(&disp_info->mipi_lock);
+		mutex_unlock(&disp_info->mipi_lock);
 		break;
 	case ALPM_EXIT:
 		ret = lcd_kit_dsi_cmds_tx(hisifd, &disp_info->alpm.exit_cmds);
 		mutex_lock(&disp_info->mipi_lock);
 		if (common_info->esd.support)
 			common_info->esd.status = ESD_RUNNING;
-		mutex_lock(&disp_info->mipi_lock);
+		mutex_unlock(&disp_info->mipi_lock);
 		hisifd->aod_mode = 0;
 		break;
 	case ALPM_ON_LOW_LIGHT:
@@ -646,7 +646,7 @@ int lcd_kit_alpm_setting(struct hisi_fb_data_type *hisifd, uint32_t mode)
 		mutex_lock(&disp_info->mipi_lock);
 		if (common_info->esd.support)
 			common_info->esd.status = ESD_RUNNING;
-		mutex_lock(&disp_info->mipi_lock);
+		mutex_unlock(&disp_info->mipi_lock);
 		break;
 	default:
 		break;
