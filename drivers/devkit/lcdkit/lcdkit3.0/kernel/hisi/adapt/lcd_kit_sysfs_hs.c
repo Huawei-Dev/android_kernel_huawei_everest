@@ -164,66 +164,49 @@ static ssize_t lcd_alpm_function_show(struct device *dev,
 static ssize_t lcd_alpm_function_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
-	ssize_t ret;
-	struct hisi_fb_data_type *hisifd = NULL;
+	struct hisi_fb_data_type *hisifd = dev_get_hisifd(dev);
+	unsigned int value;
+	int ret;
 
-	hisifd = dev_get_hisifd(dev);
-	if (!hisifd) {
-		LCD_KIT_ERR("hisifd is null\n");
-		return LCD_KIT_FAIL;
-	}
-	if (!buf) {
-		LCD_KIT_ERR("lcd alpm function store buf null Pointer!\n");
-		return LCD_KIT_FAIL;
-	}
-	if (strlen(buf) >= MAX_BUF) {
-		LCD_KIT_ERR("buf overflow!\n");
-		return LCD_KIT_FAIL;
-	}
-	if (disp_info->alpm.support) {
-		ret = sscanf(buf, "%u", &hisifd->aod_function);
-		if (!ret) {
-			LCD_KIT_ERR("sscanf return invaild:%zd\n", ret);
-			return LCD_KIT_FAIL;
-		}
-	}
+	if (!hisifd || !buf)
+		return -EINVAL;
+	if (!disp_info->alpm.support)
+		return -EOPNOTSUPP;
+	ret = kstrtouint(buf, 10, &value);
+	if (ret || value > 1)
+		return -EINVAL;
+	down(&hisifd->blank_sem);
+	hisifd->aod_function = value;
+	up(&hisifd->blank_sem);
 	return count;
 }
 
 static ssize_t lcd_alpm_setting_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
-	ssize_t ret;
-	struct hisi_fb_data_type *hisifd = NULL;
-	unsigned int mode = 0;
+	struct hisi_fb_data_type *hisifd = dev_get_hisifd(dev);
+	unsigned int mode;
+	int ret;
 
-	hisifd = dev_get_hisifd(dev);
-	if (!hisifd) {
-		LCD_KIT_ERR("hisifd is null\n");
-		return LCD_KIT_FAIL;
-	}
-	if (!buf) {
-		LCD_KIT_ERR("lcd alpm setting store buf is null!\n");
-		return LCD_KIT_FAIL;
-	}
-	if (strlen(buf) >= MAX_BUF) {
-		LCD_KIT_ERR("buf overflow!\n");
-		return LCD_KIT_FAIL;
-	}
-	ret = sscanf(buf, "%u", &mode);
-	if (!ret) {
-		LCD_KIT_ERR("sscanf return invaild:%zd\n", ret);
-		return LCD_KIT_FAIL;
-	}
+	if (!hisifd || !buf)
+		return -EINVAL;
+	if (!disp_info->alpm.support)
+		return -EOPNOTSUPP;
+	ret = kstrtouint(buf, 10, &mode);
+	if (ret)
+		return ret;
 	down(&hisifd->blank_sem);
-	if (hisifd->panel_power_on) {
-		if (disp_info->alpm.support) {
-			hisifb_activate_vsync(hisifd);
-			lcd_kit_alpm_setting(hisifd, mode);
-			hisifb_deactivate_vsync(hisifd);
-		}
+	if (!hisifd->panel_power_on) {
+		ret = -EAGAIN;
+		goto out;
 	}
+	hisifb_activate_vsync(hisifd);
+	ret = lcd_kit_alpm_setting(hisifd, mode);
+	hisifb_deactivate_vsync(hisifd);
+out:
 	up(&hisifd->blank_sem);
+	if (ret != LCD_KIT_OK)
+		return ret < 0 ? ret : -EIO;
 	return count;
 }
 

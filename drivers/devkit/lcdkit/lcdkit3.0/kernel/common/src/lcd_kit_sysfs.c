@@ -326,8 +326,8 @@ static ssize_t lcd_kit_alpm_function_store(struct device *dev,
 		return LCD_KIT_FAIL;
 	}
 	if (sysfs_ops->alpm_function_store)
-		sysfs_ops->alpm_function_store(dev, attr, buf, count);
-	return count;
+		return sysfs_ops->alpm_function_store(dev, attr, buf, count);
+	return -EOPNOTSUPP;
 }
 
 static ssize_t lcd_kit_alpm_setting_store(struct device *dev,
@@ -341,8 +341,8 @@ static ssize_t lcd_kit_alpm_setting_store(struct device *dev,
 		return LCD_KIT_FAIL;
 	}
 	if (sysfs_ops->alpm_setting_store)
-		sysfs_ops->alpm_setting_store(dev, attr, buf, count);
-	return count;
+		return sysfs_ops->alpm_setting_store(dev, attr, buf, count);
+	return -EOPNOTSUPP;
 }
 
 static ssize_t lcd_kit_func_switch_show(struct device *dev,
