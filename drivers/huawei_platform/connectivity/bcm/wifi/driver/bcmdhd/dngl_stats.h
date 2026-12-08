@@ -96,6 +96,7 @@ typedef struct {
    u8 bssid[6];                  // bssid
    u8 ap_country_str[3];         // country string advertised by AP
    u8 country_str[3];            // country string for this association
+   u8 time_slicing_duty_cycle_percent; // Android HAL; unavailable from legacy iovars
 } wifi_interface_info;
 
 typedef wifi_interface_info *wifi_interface_handle;
@@ -174,11 +175,19 @@ typedef enum
    WIFI_PEER_INVALID,
 } wifi_peer_type;
 
+/* BSS load in the Android HAL peer ABI. */
+typedef struct {
+   u16 sta_count;
+   u16 chan_util;
+   u8 PAD[4];
+} wl_lstats_bssload_info_t;
+
 /* per peer statistics */
 typedef struct {
    wifi_peer_type type;           // peer type (AP, TDLS, GO etc.)
    u8 peer_mac_address[6];        // mac address
    u32 capabilities;              // peer WIFI_CAPABILITY_XXX
+   wl_lstats_bssload_info_t bssload; // Android HAL; unavailable from legacy iovars
    u32 num_rate;                  // number of rates
    wifi_rate_stat rate_stats[];   // per rate statistics, number of entries  = num_rate
 } wifi_peer_info;

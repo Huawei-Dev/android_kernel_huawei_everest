@@ -2506,79 +2506,151 @@ static int wl_cfgvendor_priv_string_handler(struct wiphy *wiphy,
 
 #ifdef LINKSTAT_SUPPORT
 #define NUM_RATE 32
-#define NUM_PEER 1
-#define NUM_CHAN 11
+
+/* Android Broadcom HAL link statistics reply attributes. */
+enum wl_lstats_attributes {
+	WL_LSTATS_ATTR_NUM_RADIO = 1,
+	WL_LSTATS_ATTR_STATS_INFO = 2,
+};
+
+/* Android 64-bit wifi_radio_stat wire layout. Keep the firmware's
+ * wifi_radio_stat in dngl_stats.h unchanged: radiostat uses the old ABI.
+ * Never send a kernel address in the userspace pointer slot.
+ */
+struct wl_lstats_radio_android {
+	wifi_radio radio;
+	u32 on_time;
+	u32 tx_time;
+	u32 num_tx_levels;
+	u64 tx_time_per_levels;
+	u32 rx_time;
+	u32 on_time_scan;
+	u32 on_time_nbd;
+	u32 on_time_gscan;
+	u32 on_time_roam_scan;
+	u32 on_time_pno_scan;
+	u32 on_time_hs20;
+	u32 num_channels;
+};
+
 static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
-	struct wireless_dev *wdev, const void  *data, int len)
+	struct wireless_dev *wdev, const void *data, int len)
 {
-	static char iovar_buf[WLC_IOCTL_MAXLEN];
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
-	int err = 0;
+	struct net_device *ndev = bcmcfg_to_prmry_ndev(cfg);
+	struct wl_lstats_radio_android *radio;
+	wifi_radio_stat *fw_radio;
+	bool fw_stats_has_legacy_prefix;
 	wifi_iface_stat *iface;
-	wifi_radio_stat *radio;
+	wifi_peer_info *peer;
 	wl_wme_cnt_t *wl_wme_cnt;
 	wl_cnt_t *wl_cnt;
-	char *output;
+	struct sk_buff *skb;
+	char *iovar_buf, *output;
+	size_t reply_len, max_len;
+	int err;
 
-	WL_INFORM(("%s: Enter \n", __func__));
+	/* Match the legacy_headers ABI used by the 64-bit Wi-Fi HAL. */
+	BUILD_BUG_ON(sizeof(wifi_radio_stat) != 44);
+	BUILD_BUG_ON(sizeof(struct wl_lstats_radio_android) != 56);
+	BUILD_BUG_ON(offsetof(struct wl_lstats_radio_android, num_channels) != 52);
+	BUILD_BUG_ON(sizeof(wifi_iface_stat) != 376);
+	BUILD_BUG_ON(offsetof(wifi_iface_stat, peer_info) != 376);
+	BUILD_BUG_ON(sizeof(wifi_peer_info) != 28);
+	BUILD_BUG_ON(offsetof(wifi_peer_info, rate_stats) != 28);
+	BUILD_BUG_ON(sizeof(wifi_rate_stat) != 32);
 
-	bzero(cfg->ioctl_buf, WLC_IOCTL_MAXLEN);
-	bzero(iovar_buf, WLC_IOCTL_MAXLEN);
-
-	output = cfg->ioctl_buf;
-	radio = (wifi_radio_stat *)output;
-
-	err = wldev_iovar_getbuf(bcmcfg_to_prmry_ndev(cfg), "radiostat", NULL, 0,
-		iovar_buf, WLC_IOCTL_MAXLEN, NULL);
-	if (unlikely(err)) {
-		WL_ERR(("error (%d) - size = %zu\n", err, sizeof(wifi_radio_stat)));
-		return err;
+	/* Use private buffers; do not overwrite cfg->ioctl_buf shared by
+	 * other cfg80211 operations or reuse a static iovar buffer.
+	 */
+	max_len = sizeof(*radio) + sizeof(*iface) + sizeof(*peer) +
+		NUM_RATE * sizeof(wifi_rate_stat);
+	iovar_buf = kzalloc(WLC_IOCTL_MAXLEN, GFP_KERNEL);
+	output = kzalloc(max_len, GFP_KERNEL);
+	if (!iovar_buf || !output) {
+		err = -ENOMEM;
+		goto exit;
 	}
-	memcpy(output, iovar_buf, sizeof(wifi_radio_stat));
 
-	WL_DBG(("on_time %u\n", radio->on_time));
-	WL_DBG(("tx_time %u\n", radio->tx_time));
-	WL_DBG(("rx_time %u\n", radio->rx_time));
+	radio = (struct wl_lstats_radio_android *)output;
+	iface = (wifi_iface_stat *)(output + sizeof(*radio));
+	peer = iface->peer_info;
+	reply_len = sizeof(*radio) + sizeof(*iface);
 
-	radio->num_channels = NUM_CHAN;
-	output += sizeof(wifi_radio_stat);
-	output += (NUM_CHAN*sizeof(wifi_channel_stat));
-
-	err = wldev_iovar_getbuf(bcmcfg_to_prmry_ndev(cfg), "wme_counters", NULL, 0,
+	err = wldev_iovar_getbuf(ndev, "radiostat", NULL, 0,
 		iovar_buf, WLC_IOCTL_MAXLEN, NULL);
 	if (unlikely(err)) {
-		WL_ERR(("error (%d)\n", err));
-		return err;
+		WL_ERR(("%s: radiostat failed (%d)\n", __func__, err));
+		goto exit;
+	}
+	fw_radio = (wifi_radio_stat *)iovar_buf;
+	/* Everest BCM4359 returns the first eight bytes of the request
+	 * followed by three observed time counters. Do not copy the
+	 * residual IOVAR name into the Android radio ID or on_time.
+	 * Scan breakdown is not established for this firmware layout.
+	 */
+	fw_stats_has_legacy_prefix = !memcmp(iovar_buf, "radiosta", 8);
+	if (fw_stats_has_legacy_prefix) {
+		const __le32 *words = (const __le32 *)iovar_buf;
+
+		/* Single physical radio; infer the three time fields from
+		 * the observed samples at offsets 8, 12 and 16.
+		 */
+		radio->radio = 0;
+		radio->on_time = le32_to_cpu(words[2]);
+		radio->tx_time = le32_to_cpu(words[3]);
+		radio->rx_time = le32_to_cpu(words[4]);
+	} else {
+		radio->radio = fw_radio->radio;
+		radio->on_time = fw_radio->on_time;
+		radio->tx_time = fw_radio->tx_time;
+		radio->rx_time = fw_radio->rx_time;
+		radio->on_time_scan = fw_radio->on_time_scan;
+		radio->on_time_nbd = fw_radio->on_time_nbd;
+		radio->on_time_gscan = fw_radio->on_time_gscan;
+		radio->on_time_roam_scan = fw_radio->on_time_roam_scan;
+		radio->on_time_pno_scan = fw_radio->on_time_pno_scan;
+		radio->on_time_hs20 = fw_radio->on_time_hs20;
+	}
+	/* The old driver never populated its eleven channel records.
+	 * Report no channel or per-power-level records rather than dummy data.
+	 */
+
+	memset(iovar_buf, 0, WLC_IOCTL_MAXLEN);
+	err = wldev_iovar_getbuf(ndev, "wme_counters", NULL, 0,
+		iovar_buf, WLC_IOCTL_MAXLEN, NULL);
+	if (unlikely(err)) {
+		WL_ERR(("%s: wme_counters failed (%d)\n", __func__, err));
+		goto exit;
 	}
 	wl_wme_cnt = (wl_wme_cnt_t *)iovar_buf;
-	iface = (wifi_iface_stat *)output;
 
 	iface->ac[WIFI_AC_VO].ac = WIFI_AC_VO;
 	iface->ac[WIFI_AC_VO].tx_mpdu = wl_wme_cnt->tx[AC_VO].packets;
 	iface->ac[WIFI_AC_VO].rx_mpdu = wl_wme_cnt->rx[AC_VO].packets;
-	iface->ac[WIFI_AC_VO].mpdu_lost = wl_wme_cnt->tx_failed[WIFI_AC_VO].packets;
+	iface->ac[WIFI_AC_VO].mpdu_lost = wl_wme_cnt->tx_failed[AC_VO].packets;
 
 	iface->ac[WIFI_AC_VI].ac = WIFI_AC_VI;
 	iface->ac[WIFI_AC_VI].tx_mpdu = wl_wme_cnt->tx[AC_VI].packets;
 	iface->ac[WIFI_AC_VI].rx_mpdu = wl_wme_cnt->rx[AC_VI].packets;
-	iface->ac[WIFI_AC_VI].mpdu_lost = wl_wme_cnt->tx_failed[WIFI_AC_VI].packets;
+	iface->ac[WIFI_AC_VI].mpdu_lost = wl_wme_cnt->tx_failed[AC_VI].packets;
 
 	iface->ac[WIFI_AC_BE].ac = WIFI_AC_BE;
 	iface->ac[WIFI_AC_BE].tx_mpdu = wl_wme_cnt->tx[AC_BE].packets;
 	iface->ac[WIFI_AC_BE].rx_mpdu = wl_wme_cnt->rx[AC_BE].packets;
-	iface->ac[WIFI_AC_BE].mpdu_lost = wl_wme_cnt->tx_failed[WIFI_AC_BE].packets;
+	iface->ac[WIFI_AC_BE].mpdu_lost = wl_wme_cnt->tx_failed[AC_BE].packets;
 
 	iface->ac[WIFI_AC_BK].ac = WIFI_AC_BK;
 	iface->ac[WIFI_AC_BK].tx_mpdu = wl_wme_cnt->tx[AC_BK].packets;
 	iface->ac[WIFI_AC_BK].rx_mpdu = wl_wme_cnt->rx[AC_BK].packets;
-	iface->ac[WIFI_AC_BK].mpdu_lost = wl_wme_cnt->tx_failed[WIFI_AC_BK].packets;
-	bzero(iovar_buf, WLC_IOCTL_MAXLEN);
+	iface->ac[WIFI_AC_BK].mpdu_lost = wl_wme_cnt->tx_failed[AC_BK].packets;
 
-	err = wldev_iovar_getbuf(bcmcfg_to_prmry_ndev(cfg), "counters", NULL, 0,
+	memset(iovar_buf, 0, WLC_IOCTL_MAXLEN);
+	err = wldev_iovar_getbuf(ndev, "counters", NULL, 0,
 		iovar_buf, WLC_IOCTL_MAXLEN, NULL);
 	if (unlikely(err)) {
-		WL_ERR(("error (%d) - size = %zu\n", err, sizeof(wl_cnt_t)));
-		return err;
+		WL_ERR(("%s: counters failed (%d)\n", __func__, err));
+		goto exit;
 	}
 	wl_cnt = (wl_cnt_t *)iovar_buf;
 	iface->ac[WIFI_AC_BE].retries = wl_cnt->txretry;
@@ -2588,33 +2660,72 @@ static int wl_cfgvendor_lstats_get_info(struct wiphy *wiphy,
 		hw_counters_hex_dump(wl_cnt);
 	}
 #endif
-	err = wldev_get_rssi(bcmcfg_to_prmry_ndev(cfg), &iface->rssi_mgmt);
+	err = wldev_get_rssi(ndev, &iface->rssi_mgmt);
 	if (unlikely(err)) {
-		WL_ERR(("get_rssi error (%d)\n", err));
-		return err;
+		WL_ERR(("%s: get_rssi failed (%d)\n", __func__, err));
+		goto exit;
 	}
 
-	iface->num_peers = NUM_PEER;
-	iface->peer_info->num_rate = NUM_RATE;
+	/* Only publish a peer when the firmware supplies a valid BSSID.
+	 * BSS load, time slicing and TX power level stats are not available
+	 * from the old iovars; leave these fields unset (zero).
+	 */
+	iface->info.mode = WIFI_INTERFACE_STA;
+	memcpy(iface->info.mac_addr, ndev->dev_addr, ETH_ALEN);
+	err = wldev_ioctl(ndev, WLC_GET_BSSID, peer->peer_mac_address,
+		ETH_ALEN, false);
+	if (!err && is_valid_ether_addr(peer->peer_mac_address)) {
+		iface->info.state = WIFI_ASSOCIATED;
+		memcpy(iface->info.bssid, peer->peer_mac_address, ETH_ALEN);
+		iface->num_peers = 1;
+		peer->type = WIFI_PEER_AP;
+		reply_len += sizeof(*peer);
 
-	bzero(iovar_buf, WLC_IOCTL_MAXLEN);
-	output = (char *)iface + sizeof(wifi_iface_stat) + NUM_PEER*sizeof(wifi_peer_info);
-
-	err = wldev_iovar_getbuf(bcmcfg_to_prmry_ndev(cfg), "ratestat", NULL, 0,
-		iovar_buf, WLC_IOCTL_MAXLEN, NULL);
-	if (unlikely(err)) {
-		WL_ERR(("error (%d) - size = %zu\n", err, NUM_RATE*sizeof(wifi_rate_stat)));
-		return err;
+		/* The observed BCM4359 ratestat has 52-byte entries rather
+		 * than the 32-byte Android records, and contains undefined
+		 * words in its tail. Until the counter ABI is established,
+		 * omit only the optional per-rate list for this layout.
+		 * Preserve peer, WMM, RSSI and radio statistics.
+		 */
+		if (!fw_stats_has_legacy_prefix) {
+			memset(iovar_buf, 0, WLC_IOCTL_MAXLEN);
+			err = wldev_iovar_getbuf(ndev, "ratestat", NULL, 0,
+				iovar_buf, WLC_IOCTL_MAXLEN, NULL);
+			if (unlikely(err)) {
+				WL_DBG(("%s: ratestat unavailable (%d)\n", __func__, err));
+			} else {
+				peer->num_rate = NUM_RATE;
+				memcpy(peer->rate_stats, iovar_buf,
+					NUM_RATE * sizeof(wifi_rate_stat));
+				reply_len += NUM_RATE * sizeof(wifi_rate_stat);
+			}
+		}
 	}
-	memcpy(output, iovar_buf, NUM_RATE*sizeof(wifi_rate_stat));
 
-	err =  wl_cfgvendor_send_cmd_reply(wiphy, bcmcfg_to_prmry_ndev(cfg),
-		cfg->ioctl_buf, sizeof(wifi_radio_stat)+NUM_CHAN*sizeof(wifi_channel_stat)+
-		sizeof(wifi_iface_stat)+NUM_PEER*sizeof(wifi_peer_info)+
-		NUM_RATE*sizeof(wifi_rate_stat));
+	/* The Android HAL expects attributes inside NL80211_ATTR_VENDOR_DATA,
+	 * not the raw firmware-layout byte stream used by old Android HALs.
+	 */
+	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy,
+		nla_total_size(sizeof(u32)) + nla_total_size(reply_len));
+	if (!skb) {
+		err = -ENOMEM;
+		goto exit;
+	}
+	if (nla_put_u32(skb, WL_LSTATS_ATTR_NUM_RADIO, 1) ||
+		nla_put(skb, WL_LSTATS_ATTR_STATS_INFO, reply_len, output)) {
+		kfree_skb(skb);
+		err = -EMSGSIZE;
+		goto exit;
+	}
+	err = cfg80211_vendor_cmd_reply(skb);
 	if (unlikely(err))
-		WL_ERR(("Vendor Command reply failed ret:%d \n", err));
-
+		WL_ERR(("%s: vendor reply failed (%d)\n", __func__, err));
+	else
+		WL_DBG(("%s: Android stats reply: %zu bytes, %u peers\n",
+			__func__, reply_len, iface->num_peers));
+exit:
+	kfree(output);
+	kfree(iovar_buf);
 	return err;
 }
 #endif /* LINKSTAT_SUPPORT */
@@ -2811,6 +2922,14 @@ exit:
 	return ret;
 }
 
+/* Modern Broadcom HAL version request attribute IDs. Other logger
+ * operations retain their existing ABI pending a separate audit.
+ */
+enum wl_logger_version_attributes {
+	WL_LOGGER_ATTR_DRIVER_VER = 1,
+	WL_LOGGER_ATTR_FW_VER = 2,
+};
+
 static int wl_cfgvendor_dbg_get_version(struct wiphy *wiphy,
 	struct wireless_dev *wdev, const void *data, int len)
 {
@@ -2831,10 +2950,10 @@ static int wl_cfgvendor_dbg_get_version(struct wiphy *wiphy,
 	nla_for_each_attr(iter, data, len, rem) {
 		type = nla_type(iter);
 		switch (type) {
-			case DEBUG_ATTRIBUTE_GET_DRIVER:
+			case WL_LOGGER_ATTR_DRIVER_VER:
 				dhd_ver = TRUE;
 				break;
-			case DEBUG_ATTRIBUTE_GET_FW:
+			case WL_LOGGER_ATTR_FW_VER:
 				dhd_ver = FALSE;
 				break;
 			default:
